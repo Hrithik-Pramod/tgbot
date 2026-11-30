@@ -57,6 +57,8 @@ MENUS: dict[str, list[tuple[str, str]]] = {
         ("addvendor",    "register a new vendor group"),
         ("addintroducer","register an introducer and their vendor"),
         ("comms",        "commission owed to introducers"),
+        ("stop",         "pause an introducer, hiding new orders from them"),
+        ("start",        "show who is paused, and let them see again"),
         ("wallet",       "show wallets and which pairing they serve"),
         ("walletadd",    "register a new wallet address"),
         ("walletlink",   "set where a pairing pays the client"),

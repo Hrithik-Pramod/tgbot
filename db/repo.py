@@ -1128,6 +1128,108 @@ class Repo:
     # what the introducer should see, the Bridge said: "They can see utr
     # progress as well. But the rest no" (23 November 2026).
 
+    async def set_introducer_pause(
+        self, *, introducer_id: int, paused: bool, actor_party_id: int,
+    ) -> tuple[bool, str]:
+        """
+        Silence an introducer, or let them see again.
+
+            im looking for a pause but on recording on the introducer side,
+            so they do not receive the comms or notification on chosen
+            trades — Bridge, 30 November 2026
+
+        Pausing affects what happens NEXT and nothing that has already
+        happened. Orders already open were struck with the introducer in
+        them and settle that way; only orders opened from now carry the
+        exclusion. Resuming is the mirror of that — it reveals nothing that
+        was hidden, because the hiding is recorded on each order rather than
+        inferred from this flag.
+
+        Idempotent and says so. "Paused" when they were already paused reads
+        as a success and leaves somebody believing they changed something.
+        """
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """
+                    SELECT id, label, role, introducer_paused_at
+                      FROM parties WHERE id = $1 FOR UPDATE
+                    """,
+                    introducer_id,
+                )
+                if row is None:
+                    return False, "That introducer no longer exists."
+                if row["role"] != "introducer":
+                    return False, f"{row['label']} is not an introducer."
+
+                already = row["introducer_paused_at"] is not None
+                if already == paused:
+                    return False, (
+                        f"{row['label']} is already "
+                        f"{'paused' if paused else 'running'}. "
+                        "Nothing changed."
+                    )
+
+                # now() rather than a Python timestamp: the pause is compared
+                # against trades.opened_at, which the database also writes.
+                # Two clocks would make "opened while paused" depend on which
+                # of them was ahead.
+                await conn.execute(
+                    """
+                    UPDATE parties
+                       SET introducer_paused_at =
+                           CASE WHEN $2 THEN now() ELSE NULL END
+                     WHERE id = $1
+                    """,
+                    introducer_id, paused,
+                )
+                await self.audit(
+                    conn, actor_party_id=actor_party_id,
+                    action="introducer.paused" if paused else "introducer.resumed",
+                    entity_type="party", entity_id=introducer_id,
+                    detail={"label": row["label"]},
+                )
+
+        if paused:
+            return True, (
+                f"{row['label']} is paused.\n\n"
+                "Orders opened from now on are invisible to them and earn "
+                "them nothing — the whole spread stays with you. Orders "
+                "already open are unaffected.\n\n"
+                "Use /start to let them see again."
+            )
+        return True, (
+            f"{row['label']} is running again.\n\n"
+            "New orders will show on their screens and earn commission as "
+            "normal. Anything opened while they were paused stays hidden."
+        )
+
+    async def introducers_with_state(self) -> list[asyncpg.Record]:
+        """
+        Every introducer and whether they are paused, for /stop and /start.
+
+        Both commands read this one query. Two lists that could disagree
+        about who is paused is a way to pause one and resume another.
+        """
+        async with self.pool.acquire() as conn:
+            return await conn.fetch(
+                """
+                SELECT i.id, i.label, i.introducer_paused_at,
+                       (SELECT count(*) FROM parties s
+                         WHERE s.introducer_id = i.id AND s.is_active)
+                           AS vendors,
+                       (SELECT count(*) FROM trades t
+                          JOIN parties s ON s.id = t.supplier_id
+                         WHERE s.introducer_id = i.id
+                           AND t.introducer_excluded
+                           AND t.opened_at >= i.introducer_paused_at)
+                           AS hidden_since_pause
+                  FROM parties i
+                 WHERE i.role = 'introducer' AND i.is_active
+                 ORDER BY i.label
+                """
+            )
+
     async def introducer_live_trades(
         self, introducer_id: int,
     ) -> list[asyncpg.Record]:
@@ -1143,6 +1245,9 @@ class Repo:
                   JOIN parties s ON s.id = t.supplier_id
                  WHERE s.introducer_id = $1
                    AND t.status IN ('open', 'awaiting_payment')
+                   -- Opened while they were paused: invisible to them for
+                   -- ever, and carrying no commission. See migrate-021.
+                   AND NOT t.introducer_excluded
                  ORDER BY t.opened_at
                 """,
                 introducer_id,
@@ -1184,6 +1289,12 @@ class Repo:
                  WHERE s.introducer_id = $1
                    AND t.status <> 'cancelled'
                    AND t.introducer_usdt > 0
+                   -- Already implied: an excluded order carries no
+                   -- commission, so the line above excludes it too. Stated
+                   -- anyway, because "it happens to be zero" and "it must
+                   -- not be shown" are different reasons and only one of
+                   -- them survives somebody changing the other.
+                   AND NOT t.introducer_excluded
                    AND t.instructed_at IS NOT NULL
                    AND t.instructed_at >= date_trunc('day', now() AT TIME ZONE 'UTC')
                                           AT TIME ZONE 'UTC'
@@ -1210,6 +1321,10 @@ class Repo:
                   JOIN trades t ON t.id = p.trade_id
                   JOIN parties s ON s.id = t.supplier_id
                  WHERE s.introducer_id = $1
+                   -- A payment into an excluded order is as invisible as
+                   -- the order. Showing the UTRs while hiding the deal
+                   -- would be a stranger disclosure than either.
+                   AND NOT t.introducer_excluded
                  ORDER BY p.created_at DESC
                  LIMIT $2
                 """,
@@ -1254,6 +1369,10 @@ class Repo:
                   JOIN parties s ON s.id = t.supplier_id
                   JOIN parties i ON i.id = s.introducer_id
                  WHERE t.introducer_usdt > 0
+                   -- Implied by the line above, stated for the same reason
+                   -- it is stated on introducer_commission_today: the two
+                   -- facts have different causes. See migrate-021.
+                   AND NOT t.introducer_excluded
                    AND t.instructed_at IS NOT NULL
                    AND NOT EXISTS (
                          SELECT 1 FROM commission_settlements cs

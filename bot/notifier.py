@@ -599,14 +599,57 @@ class Notifier:
                     # carry their nominated account onto the new trade so the
                     # order of those two events does not matter.
                     nominated = await self.repo.latest_nomination(supplier_id)
+
+                    # Is this vendor's introducer paused?
+                    #
+                    #     im looking for a pause but on recording on the
+                    #     introducer side ... on the trade thats happened
+                    #     during the pause, this is not recorded to them
+                    #     — Bridge, 30 November 2026
+                    #
+                    # Read ONCE, here, and stamped on the order. Asking the
+                    # question later — when the commission report runs, or
+                    # when they open /earned — would mean resuming them
+                    # retroactively revealed every order that had been
+                    # hidden, and re-earned commission on deals already
+                    # settled without it.
+                    #
+                    # Read inside this transaction, on the same connection
+                    # that inserts the row, so a pause landing mid-deposit
+                    # cannot be half applied.
+                    excluded = await conn.fetchval(
+                        """
+                        SELECT i.introducer_paused_at IS NOT NULL
+                          FROM parties s
+                          JOIN parties i ON i.id = s.introducer_id
+                         WHERE s.id = $1
+                        """,
+                        supplier_id,
+                    ) or False
+
+                    # The money, closed through the rate rather than as a
+                    # special case in the arithmetic. buy equal to supply is
+                    # what the two rates meant before introducers existed:
+                    # split_three_ways then gives the introducer exactly
+                    # nothing and hands the whole spread to the desk.
+                    #
+                    # Doing it here also makes a later top-up behave. A
+                    # second deposit merging into this order is priced from
+                    # the order's own stored rates, so it stays excluded
+                    # without anybody remembering to check.
+                    buy_for_trade = (
+                        rate["supply_rate"] if excluded else rate["buy_rate"]
+                    )
+
                     trade_id = await conn.fetchval(
                         """
                         INSERT INTO trades (reference, supplier_id, client_id, wallet_id,
                                             rate_id, supply_rate, sell_rate,
                                             buy_rate, status,
                                             nominated_account_id,
+                                            introducer_excluded,
                                             supplier_label_at_trade)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9,
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'open', $9, $10,
                                 -- Pinned here rather than passed in, so a
                                 -- caller cannot open a trade without it.
                                 (SELECT label FROM parties WHERE id = $2))
@@ -619,7 +662,7 @@ class Notifier:
                         # history. It matters more here than for the other
                         # two, because commission is settled daily and
                         # signed off.
-                        rate["buy_rate"], nominated,
+                        buy_for_trade, nominated, excluded,
                     )
                     running_usdt = amount_usdt
                 else:
@@ -636,7 +679,12 @@ class Notifier:
                 # was struck at, including its buy rate.
                 supply = trade["supply_rate"] if trade else rate["supply_rate"]
                 sell = trade["sell_rate"] if trade else rate["sell_rate"]
-                buy = trade["buy_rate"] if trade else rate["buy_rate"]
+                # buy_for_trade, NOT rate["buy_rate"] — this read the rate
+                # row and stamped the order excluded while still paying
+                # commission at the introducer's rate. The CHECK added with
+                # migrate-021 refused the row, which is the only reason it
+                # was caught before it reached a commission report.
+                buy = trade["buy_rate"] if trade else buy_for_trade
 
                 # One division, three shares, guaranteed to sum to the
                 # deposit. With no introducer buy equals supply, the

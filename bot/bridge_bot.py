@@ -970,6 +970,107 @@ async def walletremove_cancel(call: CallbackQuery) -> None:
 # inside the product. Adding the supplier bot to the new group now posts it
 # to the Bridge channel (see bot/auth.py), so the two steps join up.
 
+# ----------------------------------------------------- /stop and /start
+#
+#     i want a stop button, so i can temporarily stop the bot from
+#     communicating ... and a /start, that will list the vendor on pause and
+#     start again
+#     — Bridge, 29 November 2026
+#
+#     im looking for a pause but on recording on the introducer side, so they
+#     do not receive the comms or notification on chosen trades ... on the
+#     trade thats happened during the pause, this is not recorded to them
+#     — Bridge, 30 November 2026
+#
+# Two commands rather than one toggle. A toggle needs the reader to know the
+# current state before pressing it, and the state is invisible by definition
+# — the whole point of a pause is that nothing is said.
+#
+# Both read introducers_with_state, so the two screens cannot disagree about
+# who is paused.
+
+def _introducer_keyboard(rows, prefix: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=r["label"], callback_data=f"{prefix}:{r['id']}")]
+        for r in rows
+    ])
+
+
+@router.message(Command("stop"))
+async def cmd_stop(message: Message, repo) -> None:
+    """Pause an introducer, so new orders are hidden from them."""
+    rows = [r for r in await repo.introducers_with_state()
+            if r["introducer_paused_at"] is None]
+    if not rows:
+        await message.answer(
+            "Every introducer is already paused.\n\nUse /start to let one "
+            "see again."
+        )
+        return
+
+    await message.answer(
+        "Which introducer do you want to pause?\n\n"
+        "Orders opened while they are paused will not appear on their "
+        "screens and will earn them nothing. Orders already open carry on "
+        "as they are.",
+        reply_markup=_introducer_keyboard(rows, "ipause"),
+    )
+
+
+@router.callback_query(F.data.startswith("ipause:"))
+async def stop_introducer(call: CallbackQuery, party, repo) -> None:
+    introducer_id = int(call.data.split(":", 1)[1])
+    ok, msg = await repo.set_introducer_pause(
+        introducer_id=introducer_id, paused=True, actor_party_id=party["id"],
+    )
+    await call.message.edit_text(msg)
+    await call.answer()
+
+
+@router.message(Command("start"))
+async def cmd_start(message: Message, repo) -> None:
+    """
+    Who is paused, for how long, and how much they have not been shown.
+
+    The count is the point. A pause is silent, so the only way it gets
+    noticed is by being asked about — and every order it hides is one the
+    commission report will not carry.
+    """
+    rows = [r for r in await repo.introducers_with_state()
+            if r["introducer_paused_at"] is not None]
+    if not rows:
+        await message.answer(
+            "Nobody is paused. Every introducer is seeing their orders "
+            "normally.\n\nUse /stop to pause one."
+        )
+        return
+
+    lines = ["Paused introducers.", ""]
+    for r in rows:
+        since = fmt_when(r["introducer_paused_at"])
+        hidden = r["hidden_since_pause"] or 0
+        lines.append(
+            f"{r['label']}   paused {since}   "
+            f"{hidden} order{'' if hidden == 1 else 's'} hidden"
+        )
+    lines += ["", "Pick one to let them see again."]
+
+    await message.answer(
+        "\n".join(lines), reply_markup=_introducer_keyboard(rows, "iresume"),
+    )
+
+
+@router.callback_query(F.data.startswith("iresume:"))
+async def start_introducer(call: CallbackQuery, party, repo) -> None:
+    introducer_id = int(call.data.split(":", 1)[1])
+    ok, msg = await repo.set_introducer_pause(
+        introducer_id=introducer_id, paused=False, actor_party_id=party["id"],
+    )
+    await call.message.edit_text(msg)
+    await call.answer()
+
+
 @router.message(Command("comms"))
 async def cmd_comms(message: Message, repo) -> None:
     """

@@ -57,6 +57,12 @@ CREATE TABLE parties (
     -- same introducer — not asked for, and free to leave possible.
     introducer_id   BIGINT      REFERENCES parties(id),
 
+    -- Set on an INTRODUCER while the Bridge wants them to see nothing.
+    -- NULL is running. Orders opened while this is set are stamped
+    -- introducer_excluded and are invisible to them for ever; orders
+    -- already open are untouched. See migrate-021.
+    introducer_paused_at TIMESTAMPTZ,
+
     CONSTRAINT parties_label_unique UNIQUE (label),
     -- One chat maps to exactly one party. Without this, a chat registered twice
     -- would make the party a command resolves to ambiguous.
@@ -65,7 +71,12 @@ CREATE TABLE parties (
     -- introducer is the other half, and a CHECK cannot see another row, so
     -- it is the trigger below. See migrate-017.
     CONSTRAINT parties_introducer_shape
-        CHECK (introducer_id IS NULL OR role = 'supplier')
+        CHECK (introducer_id IS NULL OR role = 'supplier'),
+    -- Only an introducer can be paused. A paused vendor or client would read
+    -- as something this column does not do, and somebody would eventually
+    -- set it expecting the group to go quiet.
+    CONSTRAINT parties_pause_is_for_introducers
+        CHECK (introducer_paused_at IS NULL OR role = 'introducer')
 );
 
 CREATE INDEX parties_chat_idx ON parties (telegram_chat_id) WHERE is_active;
@@ -309,6 +320,26 @@ CREATE TABLE trades (
     introducer_usdt NUMERIC(20, 6) NOT NULL DEFAULT 0
         CHECK (introducer_usdt >= 0),
 
+    -- This order was opened while its vendor's introducer was paused, so
+    -- the introducer neither sees it nor earns on it and the whole spread
+    -- stays with the desk (Bridge, 30 November 2026).
+    --
+    -- Stamped when the order opens rather than read from the pause flag at
+    -- query time. Deriving it live would mean resuming an introducer
+    -- retroactively revealed every trade that had been hidden from them,
+    -- and re-earned commission on deals already settled without it.
+    --
+    -- The money is closed through buy_rate — an excluded order is struck
+    -- with buy equal to supply, so split_three_ways gives the introducer
+    -- exactly nothing without the arithmetic needing to know about this
+    -- column at all. See migrate-021.
+    introducer_excluded BOOLEAN NOT NULL DEFAULT FALSE,
+
+    -- The two are set together when the order opens. This is what stops
+    -- them being set apart afterwards.
+    CONSTRAINT trades_excluded_pays_no_commission
+        CHECK (NOT introducer_excluded OR introducer_usdt = 0),
+
     -- One account per trade, nominated by the supplier when they send
     -- (client decision, 7 Sep 2026). Null until the supplier runs /send;
     -- the Bridge can still override it at confirmation.
@@ -402,6 +433,12 @@ CREATE INDEX trades_unannounced_idx ON trades (opened_at)
     WHERE announced_at IS NULL;
 
 CREATE INDEX trades_supplier_idx ON trades (supplier_id, opened_at DESC);
+
+-- The introducer's screens filter on this on every read. Partial, because
+-- an excluded order is never looked for by them again. See migrate-021.
+CREATE INDEX trades_introducer_visible
+    ON trades (supplier_id, opened_at)
+    WHERE NOT introducer_excluded;
 CREATE INDEX trades_client_idx   ON trades (client_id, opened_at DESC);
 
 -- Same reasoning as on rates: a trade written by any path at all gets
