@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from decimal import Decimal
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -20,7 +21,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery,
 # The Bridge's preview and the vendor's own copy are the same file, written
 # by the same function. See cmd_statement.
 from bot.bridge_trade import render_vendor_statement_csv
-from core.money import fmt_inr
+from core.money import fmt_inr, fmt_usdt_plain, round_usdt
 from core.clock import fmt_when
 from core.summary import render_mini_statement, render_own_accounts
 
@@ -569,33 +570,48 @@ async def send_account(call: CallbackQuery, state: FSMContext, party, repo, noti
             "Noted. This will be applied once your deposit is detected."
         )
 
-        # The offer to divide it, and only here.
-        #
-        #     the option i have to split a trade, can i add that to vendor
-        #     side / so Hash, the choose account, then split? / but not
-        #     amount, we just offer split 50/50
-        #     — Bridge, 27 November 2026
-        #
-        # Offered ONLY when nothing of theirs is already open. A deposit
-        # arriving while they have a live order is merged into it rather
-        # than opening a second, and dividing that total would move figures
-        # the Bridge has already been working from:
-        #
-        #     fresh order, so one already there is on its own, this is new
-        #     — Bridge
-        #
-        # So the button is absent in exactly the case where the answer would
-        # have to be no. A button that answers back is the thing /cancel
-        # spent three days doing.
-        await call.message.answer(
-            "Do you want this to arrive as two equal orders?",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(
-                    text="Split into 2", callback_data="ssplit:yes"),
-                InlineKeyboardButton(
-                    text="Keep as one", callback_data="ssplit:no"),
-            ]]),
-        )
+    # The offer to divide it.
+    #
+    # ASKED IN BOTH CASES, SINCE 3 DECEMBER 2026
+    #
+    # It used to sit only in the `else` above — the branch that runs when
+    # the vendor has nothing open — reasoning that an existing order meant
+    # the deposit had merged into it and must not be divided.
+    #
+    #     also noted by vendor, split is not showing as an option on the
+    #     groups for them? — Bridge
+    #
+    # The monitor sees the USDT before the vendor types anything, so by this
+    # point their own deposit has usually opened its own order and the
+    # nomination has just attached to it. The offer was being suppressed by
+    # the very order it should have been dividing. It never appeared once in
+    # the four days after it shipped.
+    #
+    # Whether it can actually be honoured is now decided when they answer,
+    # against the order itself, rather than guessed from whether one exists.
+    #
+    #     the option i have to split a trade, can i add that to vendor side
+    #     so Hash, the choose account, then split?
+    #     but not amount, we just offer split 50/50
+    #     — Bridge, 27 November 2026
+    #
+    # The rule it still obeys is unchanged: only a FRESH order is divided.
+    #
+    #     fresh order, so one already there is on its own, this is new
+    #     — Bridge
+    #
+    # A deposit that merged into a running order is refused when they tap,
+    # and told so — which is better than a button that is silently absent,
+    # because an absent button looks exactly like a broken one.
+    await call.message.answer(
+        "Do you want this to arrive as two equal orders?",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text="Split into 2", callback_data="ssplit:yes"),
+            InlineKeyboardButton(
+                text="Keep as one", callback_data="ssplit:no"),
+        ]]),
+    )
     await call.answer()
 
 
@@ -608,6 +624,43 @@ async def send_account(call: CallbackQuery, state: FSMContext, party, repo, noti
 # tap can only ever affect the tapper's own claim.
 @router.callback_query(F.data == "ssplit:yes")
 async def send_split_yes(call: CallbackQuery, party, repo) -> None:
+    # TWO PATHS, DECIDED HERE AND NOT WHEN THE BUTTON WAS DRAWN.
+    #
+    # The deposit has usually landed already by the time they answer — the
+    # monitor is seconds, a person is a minute — so the order exists and
+    # remembering a request for it would wait for an arrival that has been
+    # and gone. Those requests sat unconsumed and would have divided whatever
+    # the vendor sent NEXT.
+    #
+    # So: an order that is still fresh is divided now. Only when there is
+    # nothing yet is the request remembered for the deposit still in flight.
+    fresh = await repo.splittable_fresh_trade(party["id"])
+
+    if fresh is not None:
+        total = Decimal(fresh["usdt_received"])
+        ok, msg, detail = await repo.split_trade(
+            trade_id=fresh["id"], actor_party_id=party["id"],
+            first_usdt=round_usdt(total / 2),
+        )
+        if ok:
+            await call.message.edit_text(
+                "Done. It is now two equal orders of "
+                f"{fmt_usdt_plain(detail['first']['usdt'])} USDT."
+            )
+        else:
+            # The refusal reason is the desk's business, not the vendor's —
+            # it names orders and their state. They get the fact.
+            log.warning(
+                "vendor split refused for %s on %s: %s",
+                party["id"], fresh["reference"], msg,
+            )
+            await call.message.edit_text(
+                "I could not divide this one. It will arrive as a single "
+                "order."
+            )
+        await call.answer()
+        return
+
     ok = await repo.request_split_on_latest_send(party["id"])
     if ok:
         await call.message.edit_text(

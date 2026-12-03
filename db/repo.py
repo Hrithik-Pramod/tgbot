@@ -3190,6 +3190,65 @@ class Repo:
             )
             return row is not None
 
+    async def splittable_fresh_trade(
+        self, supplier_id: int,
+    ) -> Optional[asyncpg.Record]:
+        """
+        This vendor's order that could still be divided, if they have one.
+
+        WHY THIS EXISTS — 3 DECEMBER 2026
+
+            also noted by vendor, split is not showing as an option on the
+            groups for them? — Bridge
+
+        It never showed. The offer was written into the branch of /send
+        that runs when the vendor has NOTHING open, on the reasoning that an
+        existing order means the deposit merged into it and must not be
+        divided.
+
+        That reasoning missed the ordinary sequence. The monitor sees the
+        USDT before the vendor types anything — twelve seconds before, on
+        3 December — so by the time they reach the account step, their own
+        deposit has already opened its own fresh order. The nomination
+        attaches to that, and the offer was suppressed by the very order it
+        should have been dividing. Fifteen claims over three days, not one
+        split request among them.
+
+        So the question is asked of the order rather than of whether one
+        exists: is it fresh, untouched, and still only this deposit?
+
+        THE CONDITIONS ARE split_trade's OWN
+
+        Not a second opinion. If this says yes and split_trade then refuses,
+        the vendor is told nothing happened and nobody knows why — so these
+        mirror its guards exactly, and tests/test_split_into_two_orders.py
+        is what stops the two drifting.
+        """
+        async with self.pool.acquire() as conn:
+            return await conn.fetchrow(
+                """
+                SELECT t.id, t.reference, t.usdt_received
+                  FROM trades t
+                 WHERE t.supplier_id = $1
+                   AND t.status IN ('open', 'awaiting_payment')
+                   AND t.instructed_at IS NULL
+                   AND t.usdt_received > 0
+                   AND t.split_from_trade_id IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM payments p
+                                    WHERE p.trade_id = t.id)
+                   AND NOT EXISTS (SELECT 1 FROM trades c
+                                    WHERE c.split_from_trade_id = t.id)
+                   -- One deposit only. A second tranche means the vendor
+                   -- sent twice into one order, and halving that total
+                   -- divides money they did not ask about.
+                   AND (SELECT count(*) FROM deposits d
+                         WHERE d.trade_id = t.id) = 1
+                 ORDER BY t.opened_at DESC
+                 LIMIT 1
+                """,
+                supplier_id,
+            )
+
     async def deposit_opened_a_fresh_trade(
         self, deposit_id: int,
     ) -> Optional[asyncpg.Record]:

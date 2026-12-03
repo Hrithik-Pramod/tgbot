@@ -462,6 +462,217 @@ class TestTheMonitorActsOnTheAnswer:
         assert repo.split_calls[0]["first"] == D("4825.25")
 
 
+@pytest.mark.asyncio
+class TestWhichOrderCanStillBeDivided:
+    """
+    splittable_fresh_trade is what the button consults when the vendor taps.
+    A mutation removing its one-deposit condition passed everything — the
+    monitor's copy of the rule was covered and this one was not, so a merged
+    order would have been halved at /send.
+    """
+
+    async def test_a_fresh_order_is_offered(self, repo, desk):
+        trade_id, _ = await _open_trade(repo, desk, D("10000"))
+        found = await repo.splittable_fresh_trade(desk["supplier"])
+        assert found is not None and found["id"] == trade_id
+
+    async def test_a_merged_order_is_not(self, repo, desk):
+        """
+            fresh order, so one already there is on its own, this is new
+            — Bridge
+
+        Two deposits on one order means the vendor sent twice into it.
+        Halving that total divides money they never asked about.
+        """
+        trade_id, _ = await _open_trade(repo, desk, D("20000"))
+        async with repo.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO deposits (tx_hash, wallet_id, trade_id,
+                                      amount_usdt, status)
+                VALUES ('hash-second', $1, $2, 10000, 'confirmed')
+                """, desk["wallet"], trade_id)
+            await conn.execute(
+                "UPDATE trades SET usdt_received = 30000 WHERE id = $1",
+                trade_id)
+
+        assert await repo.splittable_fresh_trade(desk["supplier"]) is None
+
+    async def test_an_instructed_order_is_not(self, repo, desk):
+        trade_id, _ = await _open_trade(repo, desk, D("10000"))
+        async with repo.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE trades SET instructed_at = now() WHERE id = $1",
+                trade_id)
+        assert await repo.splittable_fresh_trade(desk["supplier"]) is None
+
+    async def test_an_order_with_money_on_it_is_not(self, repo, desk):
+        trade_id, _ = await _open_trade(repo, desk, D("10000"))
+        async with repo.pool.acquire() as conn:
+            account = await conn.fetchval(
+                """
+                INSERT INTO bank_accounts (party_id, account_name,
+                                           account_number, ifsc)
+                VALUES ($1, 'Acc', '50200000000000', 'EXBK0001234')
+                RETURNING id
+                """, desk["supplier"])
+            await conn.execute(
+                """
+                INSERT INTO payments (trade_id, utr, amount_inr,
+                                      beneficiary_account_id, added_by,
+                                      sequence_no)
+                VALUES ($1, 'BKIDR10000000000000001', 1000, $2, $3, 1)
+                """, trade_id, account, desk["client"])
+
+        assert await repo.splittable_fresh_trade(desk["supplier"]) is None
+
+    async def test_an_already_split_order_is_not(self, repo, desk):
+        trade_id, _ = await _open_trade(repo, desk, D("10000"))
+        ok, msg, _ = await repo.split_trade(
+            trade_id=trade_id, actor_party_id=desk["supplier"],
+            first_usdt=D("5000.00"))
+        assert ok, msg
+
+        assert await repo.splittable_fresh_trade(desk["supplier"]) is None
+
+    async def test_another_vendors_order_is_not_offered(self, repo, desk):
+        await _open_trade(repo, desk, D("10000"))
+        other = await repo.add_party(
+            role="supplier", label="Raj", display_name=None,
+            telegram_chat_id=-1009, telegram_user_id=None,
+            actor_party_id=desk["bridge"])
+        assert await repo.splittable_fresh_trade(other) is None
+
+    async def test_nothing_open_returns_nothing(self, repo, desk):
+        assert await repo.splittable_fresh_trade(desk["supplier"]) is None
+
+
+class _TapRepo:
+    """Enough repo for the ssplit:yes handler."""
+
+    def __init__(self, fresh=None, remember_ok=True, split_ok=True):
+        self._fresh = fresh
+        self._remember_ok = remember_ok
+        self._split_ok = split_ok
+        self.split_calls = []
+        self.remembered = False
+
+    async def splittable_fresh_trade(self, supplier_id):
+        return self._fresh
+
+    async def split_trade(self, *, trade_id, actor_party_id, first_usdt):
+        self.split_calls.append(
+            dict(trade_id=trade_id, actor=actor_party_id, first=first_usdt))
+        if not self._split_ok:
+            return False, "already instructed", None
+        return True, "ok", {
+            "first": {"reference": "BRAV1", "usdt": first_usdt},
+            "second": {"reference": "BRAV2", "usdt": first_usdt},
+        }
+
+    async def request_split_on_latest_send(self, supplier_id):
+        self.remembered = True
+        return self._remember_ok
+
+
+class _Call:
+    class _M:
+        def __init__(self): self.texts = []
+        async def edit_text(self, t, **kw): self.texts.append(t)
+        async def answer(self, t, **kw): self.texts.append(t)
+
+    def __init__(self):
+        self.message = self._M()
+
+    async def answer(self, *a, **kw): pass
+
+
+FRESH_ORDER = {"id": 7, "reference": "BRAV9", "usdt_received": D("10000")}
+
+
+@pytest.mark.asyncio
+class TestTappingYes:
+    async def test_an_existing_fresh_order_is_split_at_once(self):
+        """
+        The deposit has already landed by the time they answer, so there is
+        nothing to remember — the order is there and gets divided now.
+        """
+        from bot import supplier_bot
+
+        repo = _TapRepo(fresh=FRESH_ORDER)
+        call = _Call()
+        await supplier_bot.send_split_yes(call, {"id": 3}, repo)
+
+        assert repo.split_calls == [
+            dict(trade_id=7, actor=3, first=D("5000.00"))
+        ]
+        assert repo.remembered is False
+        assert "two equal orders" in call.message.texts[0]
+
+    async def test_with_no_order_yet_it_is_remembered(self):
+        """
+        The USDT is still in transit. The request waits for the deposit
+        that opens an order.
+        """
+        from bot import supplier_bot
+
+        repo = _TapRepo(fresh=None)
+        call = _Call()
+        await supplier_bot.send_split_yes(call, {"id": 3}, repo)
+
+        assert repo.split_calls == []
+        assert repo.remembered is True
+
+    async def test_a_refused_split_is_not_then_remembered(self):
+        """
+        Falling through to the remembered path after a refusal would carry
+        the request onto the vendor's NEXT deposit, days later, with no
+        prompt in sight.
+        """
+        from bot import supplier_bot
+
+        repo = _TapRepo(fresh=FRESH_ORDER, split_ok=False)
+        call = _Call()
+        await supplier_bot.send_split_yes(call, {"id": 3}, repo)
+
+        assert repo.remembered is False
+        assert "single order" in call.message.texts[0]
+
+    async def test_the_vendor_is_not_told_why_it_refused(self):
+        """
+        The reason names orders and their state, which is the desk's
+        business. They get the fact and the desk gets the log line.
+        """
+        from bot import supplier_bot
+
+        repo = _TapRepo(fresh=FRESH_ORDER, split_ok=False)
+        call = _Call()
+        await supplier_bot.send_split_yes(call, {"id": 3}, repo)
+
+        assert "instructed" not in call.message.texts[0].lower()
+
+    async def test_an_odd_total_halves_to_two_decimals(self):
+        from bot import supplier_bot
+
+        repo = _TapRepo(fresh={**FRESH_ORDER, "usdt_received": D("9650.508")})
+        await supplier_bot.send_split_yes(_Call(), {"id": 3}, repo)
+
+        assert repo.split_calls[0]["first"] == D("4825.25")
+
+    async def test_nothing_to_attach_to_is_said_out_loud(self):
+        """
+        No order and no claim to hang the request on. Silence here would
+        have the vendor believe it was noted.
+        """
+        from bot import supplier_bot
+
+        repo = _TapRepo(fresh=None, remember_ok=False)
+        call = _Call()
+        await supplier_bot.send_split_yes(call, {"id": 3}, repo)
+
+        assert "could not" in call.message.texts[0].lower()
+
+
 class TestTheShapeOfIt:
     def test_the_fresh_check_counts_deposits(self):
         """
@@ -489,21 +700,52 @@ class TestTheShapeOfIt:
         assert "split_applied_at" in body
         assert "pending_sends_split_shape" in body
 
-    def test_the_vendor_is_offered_it_only_with_nothing_open(self):
+    def test_the_vendor_is_offered_it_whether_or_not_an_order_exists(self):
         """
-        The button is absent exactly where the answer would have to be no.
-        It sits in the `else` of `if attached:` — attached meaning a live
-        order the deposit will merge into.
+        REVERSED 3 December 2026.
+
+        This asserted the opposite: that the button lived in the `else` of
+        `if attached:`, offered only when the vendor had nothing open. That
+        was the design and the design was wrong — the monitor sees the USDT
+        before the vendor types, so by the account step their own deposit
+        has already opened an order and the offer was suppressed by the very
+        order it should have divided.
+
+            also noted by vendor, split is not showing as an option on the
+            groups for them? — Bridge
+
+        Fifteen /send claims in three days, not one split request. The
+        button had never appeared.
+
+        It is now asked in both cases and the answer is decided when they
+        tap, against the order itself.
+
+        Asserted by indentation rather than by text order. The first
+        rewrite of this test still passed with the button moved out of the
+        branch entirely, because `partition("else:")` only cares what comes
+        after the word — and the button does come after it, at a different
+        depth. A test that cannot see the difference between "inside the
+        else" and "after the whole if" is not testing the thing it names.
         """
         import inspect
+        import textwrap
 
         from bot import supplier_bot
-        src = inspect.getsource(supplier_bot.send_account)
-        assert "ssplit:yes" in src
-        head, _, tail = src.partition("if attached:")
-        body, _, otherwise = tail.partition("else:")
-        assert "ssplit:yes" not in body
-        assert "ssplit:yes" in otherwise
+        src = textwrap.dedent(inspect.getsource(supplier_bot.send_account))
+
+        offer = next(line for line in src.splitlines()
+                     if "ssplit:yes" in line)
+        # Walk back to the statement that introduces it.
+        lines = src.splitlines()
+        i = lines.index(offer)
+        while i >= 0 and not lines[i].lstrip().startswith("await call.message.answer("):
+            i -= 1
+        indent = len(lines[i]) - len(lines[i].lstrip())
+
+        assert indent == 4, (
+            "the offer is nested inside a branch again, so it is conditional "
+            "on something — it must be asked in both cases"
+        )
 
     def test_the_monitor_splits_after_announcing(self):
         """

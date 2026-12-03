@@ -297,7 +297,8 @@ async def _log_shared_decision(repo, party, p, matchable, *,
         log.exception("could not record the shared-account decision")
 
 
-async def _place_on_shared_account(message, p, matchable, party, repo, notifier):
+async def _place_on_shared_account(message, p, matchable, party, repo, notifier,
+                                   key=None):
     """
     One account, two vendors. Decide without asking the client.
 
@@ -327,7 +328,26 @@ async def _place_on_shared_account(message, p, matchable, party, repo, notifier)
     The client is never told there are two orders. They do not know the
     orders exist and it is not theirs to know (11 September disclosure).
     """
-    key = shared_account_for(p.beneficiary, matchable)
+    # The caller may already know which physical account this is.
+    #
+    # shared_account_for answers "is this name ambiguous, and ambiguous
+    # because one account is registered to several vendors?" — it needs at
+    # least two name candidates to say yes. That is the right question when
+    # the NAME is all we have. It is the wrong one when the name resolved
+    # cleanly to a row and the account behind that row is nonetheless shared.
+    #
+    # 3 December 2026: two vendors both held the same collection account,
+    # registered under two spellings of one company name. Every
+    # slip carried Raj's spelling, matched his row exactly, and was booked to
+    # his order — while /collect, set three times to the other order, was
+    # never consulted, because this function was never reached.
+    #
+    #     i have set command 3 times, but it still not doing it
+    #     — Bridge, 11:59
+    #
+    # He moved eleven payments by hand before anyone understood why. So the
+    # caller now resolves the account first and hands the key down.
+    key = key or shared_account_for(p.beneficiary, matchable)
     if key is None:
         await _log_shared_decision(repo, party, p, matchable,
                                    reason="the name did not resolve to a "
@@ -922,9 +942,33 @@ async def on_pasted_payment(message: Message, state: FSMContext, party, repo,
         # Every other kind of unmatched name is untouched and still asks the
         # client, including two vendors at two different banks under the same
         # holder name — they CAN answer that one.
+        # A name that resolved is not the same as an account that is
+        # unambiguous.
+        #
+        # The row carries a trade, so a clean name match used to settle it
+        # outright. But the client pays an ACCOUNT, and if more than one
+        # order is collecting into that account the slip cannot say which —
+        # whatever it is spelled. Two vendors registering one account under
+        # two spellings made every slip look decisive and sent it all to
+        # whichever vendor's spelling the client happened to type.
+        #
+        # Asked of the ledger rather than the name: how many live orders are
+        # on this physical account. More than one and it is the Bridge's
+        # question, which is what /collect answers.
+        shared_key = None
+        if row is not None:
+            on_account = await repo.live_trades_on_account(
+                client_id=party["id"],
+                account_number=str(row["account_number"]),
+                ifsc=str(row["ifsc"]),
+            )
+            if len(on_account) > 1:
+                shared_key = (str(row["account_number"]), str(row["ifsc"]))
+                account_id, row = None, None
+
         if account_id is None:
             placed = await _place_on_shared_account(
-                message, p, matchable, party, repo, notifier
+                message, p, matchable, party, repo, notifier, key=shared_key
             )
             if placed is not None:
                 outcome, line = placed
