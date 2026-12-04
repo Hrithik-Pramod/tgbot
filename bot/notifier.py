@@ -35,6 +35,9 @@ class Notifier:
         # send to an introducer checks it first, so the desk runs normally
         # when the fourth bot does not exist.
         self.introducer_bot = None
+        # The same, for the run-off groups and OBSERVER_BOT_TOKEN. A desk
+        # with no observer groups needs no fifth token and notices nothing.
+        self.observer_bot = None
         self.repo = repo
         self.config = config
 
@@ -248,7 +251,32 @@ class Notifier:
             log.warning("cannot notify unknown or inactive party %s", party_id)
             return
 
-        bot = self.supplier_bot if row["role"] == "supplier" else self.client_bot
+        # One bot per role, matching bot/auth.py — which refuses a chat
+        # registered as anything but its own role. Sending with the wrong
+        # bot produces a message from a bot the group has never seen, or
+        # nothing at all if it is not a member.
+        #
+        # The fallthrough was `client_bot` for everything that was not a
+        # supplier, which was true while there were three roles. An observer
+        # reached by the client bot would be a run-off group messaged by the
+        # bot that serves the client — and silence, since it is not in that
+        # group.
+        bot = {
+            "supplier": self.supplier_bot,
+            "observer": self.observer_bot,
+            "introducer": self.introducer_bot,
+        }.get(row["role"], self.client_bot)
+
+        if bot is None:
+            # The role's bot is not configured — no token for it. Said out
+            # loud rather than swallowed: a group registered for a bot that
+            # is not running looks exactly like a bot that is broken.
+            log.warning(
+                "no bot configured for role %s; party %s was not notified",
+                row["role"], party_id,
+            )
+            return
+
         chat_id = row["telegram_chat_id"]
         try:
             await bot.send_message(

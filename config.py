@@ -100,6 +100,7 @@ class Config:
     # Absent, the fourth dispatcher is never built and every introducer
     # command simply does not exist; the other three bots run exactly as
     # before. See main.py.
+    observer_bot_token: str
     introducer_bot_token: str | None = None
 
     @classmethod
@@ -108,6 +109,7 @@ class Config:
             bridge_bot_token=_req("BRIDGE_BOT_TOKEN"),
             supplier_bot_token=_req("SUPPLIER_BOT_TOKEN"),
             client_bot_token=_req("CLIENT_BOT_TOKEN"),
+            observer_bot_token=_opt("OBSERVER_BOT_TOKEN", ""),
             introducer_bot_token=_opt("INTRODUCER_BOT_TOKEN", "") or None,
             bridge_user_id=int(_opt("BRIDGE_USER_ID", "0")),
             strict_bridge_user=_opt("STRICT_BRIDGE_USER", "false").lower()

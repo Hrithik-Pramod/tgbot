@@ -67,6 +67,12 @@ class AddIntroducer(StatesGroup):
     vendor = State()
 
 
+class AddObserver(StatesGroup):
+    label = State()
+    chat = State()
+    vendor = State()
+
+
 class AddVendor(StatesGroup):
     label = State()
     prefix = State()
@@ -1150,6 +1156,121 @@ async def comms_settle(call: CallbackQuery, party, repo) -> None:
         introducer_id=introducer_id, actor_party_id=party["id"]
     )
     await call.message.answer(msg)
+    await call.answer()
+
+
+@router.message(Command("addobserver"))
+async def cmd_addobserver(message: Message, state: FSMContext, repo) -> None:
+    """
+    Register a run-off group against the vendor whose collections it watches.
+
+        can we set up a group that only allows them to see notifications of
+        UTRS and when completed these are created under vendor group, so run
+        offs — Bridge, 3 December 2026
+
+    No wallet, no prefix, no rate. They receive nothing, open nothing, and
+    see rupees arriving on one vendor and a line when a deal finishes.
+
+    More than one group may watch the same vendor, unlike an introducer —
+    there is nothing to divide, so nothing to be ambiguous about.
+    """
+    suppliers = await repo.list_parties("supplier")
+    if not suppliers:
+        await message.answer(
+            "There are no vendors registered, so there is nothing for a "
+            "run-off group to watch."
+        )
+        return
+
+    await state.set_state(AddObserver.label)
+    await message.answer(
+        "Registering a run-off group.\n\n"
+        "What do you want to call it? This is for your own screens."
+    )
+
+
+@router.message(AddObserver.label)
+async def addobserver_label(message: Message, state: FSMContext) -> None:
+    label = (message.text or "").strip()
+    if len(label) < 2:
+        await message.answer("Give it a name of at least two characters.")
+        return
+    await state.update_data(label=label)
+    await state.set_state(AddObserver.chat)
+    await message.answer(
+        "What is the group's chat id?\n\n"
+        "Create the group, add @pt_runoff_desk_bot to it, and it will post "
+        "the id here. It starts with a minus sign."
+    )
+
+
+@router.message(AddObserver.chat)
+async def addobserver_chat(message: Message, state: FSMContext, repo) -> None:
+    raw = (message.text or "").strip()
+    try:
+        chat_id = int(raw)
+    except ValueError:
+        await message.answer(
+            "That is not a chat id. It is a number, usually beginning with "
+            "-100. Add the bot to the group and I will post it here."
+        )
+        return
+
+    if chat_id >= 0:
+        await message.answer(
+            "That is a personal chat, not a group. Access is granted by "
+            "group membership, so this has to be a group you administer."
+        )
+        return
+
+    await state.update_data(chat_id=chat_id)
+    suppliers = await repo.list_parties("supplier")
+    await state.set_state(AddObserver.vendor)
+    await message.answer(
+        "Whose collections will they see?",
+        reply_markup=_party_keyboard(suppliers, "ao_sup"),
+    )
+
+
+@router.callback_query(AddObserver.vendor, F.data.startswith("ao_sup:"))
+async def addobserver_vendor(
+    call: CallbackQuery, state: FSMContext, party, repo
+) -> None:
+    supplier_id = int(call.data.split(":", 1)[1])
+    data = await state.get_data()
+    await state.clear()
+
+    try:
+        observer_id = await repo.add_party(
+            role="observer", label=data["label"], display_name=None,
+            telegram_chat_id=data["chat_id"], telegram_user_id=None,
+            actor_party_id=party["id"],
+        )
+        await repo.set_observed_supplier(
+            observer_id=observer_id, supplier_id=supplier_id,
+            actor_party_id=party["id"],
+        )
+    except Exception as exc:
+        await call.message.edit_text(
+            f"That did not work: {exc}\n\nNothing was created."
+        )
+        await call.answer()
+        return
+
+    vendor = await repo.party_label(supplier_id)
+
+    # Said plainly, because the whole value of this group is that it can be
+    # handed to people who are not party to the deal. Anyone adding members
+    # to it should know exactly what those members will see.
+    await call.message.edit_text(
+        f"{data['label']} is registered and will see {vendor}'s "
+        "collections.\n\n"
+        "They get each payment as it lands — UTR, amount, the deal number "
+        "and the running total on that deal — and a line when a deal "
+        "finishes.\n\n"
+        "They do NOT see the USDT, the rates, your margin, the client, or "
+        "what is still outstanding."
+    )
     await call.answer()
 
 

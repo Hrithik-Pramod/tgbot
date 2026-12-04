@@ -61,6 +61,7 @@ from typing import Any, Optional
 import httpx
 
 from core.money import round_usdt
+from bot.observer_bot import render_completion, render_payment_line
 from core.summary import render_payout_notice, tx_link
 
 log = logging.getLogger(__name__)
@@ -526,6 +527,7 @@ class DepositMonitor:
         await self._release_held_announcements()
         await self._chase_held_payments()
         await self._close_covered_trades()
+        await self._tell_the_observers()
 
     async def _close_covered_trades(self) -> None:
         """
@@ -564,6 +566,61 @@ class DepositMonitor:
                     )
         except Exception:
             log.exception("could not close covered trades")
+
+    async def _tell_the_observers(self) -> None:
+        """
+        Push rupees in, and finished deals, to the run-off groups.
+
+            can we set up a group that only allows them to see notifications
+            of UTRS and when completed — Bridge, 3 December 2026
+
+        A SWEEP RATHER THAN A CALL AT EACH RECORDING PATH
+
+        A payment reaches the ledger from six places. Pushing from each
+        means every future author has to remember, which is the mistake
+        _close_covered_trades exists to end — SUPA43 sat covered and silent
+        on 2 October because one new path forgot to ask.
+
+        It also survives a restart. A message sent from the recording path
+        and lost to a crash is gone; a payment this has not stamped is
+        simply still waiting.
+
+        STAMPED BEFORE SENDING, DELIBERATELY
+
+        A send that fails is one message a run-off does not get. A stamp
+        that fails after a successful send is the same message twice, into
+        a group whose whole purpose is counting what arrived — and a
+        duplicate UTR there reads as money that came twice. Of the two,
+        losing one notice is the lesser harm, and /utrs recovers it.
+
+        Swallowed whole, like every other sweep step. Nobody's rupees
+        depend on this; the ledger is already right.
+        """
+        try:
+            await self.repo.stamp_unwatched()
+
+            for p in await self.repo.payments_to_tell_observers():
+                if not await self.repo.mark_payment_observed(p["id"]):
+                    continue        # another sweep claimed it
+                text = render_payment_line(
+                    utr=p["utr"], amount_inr=p["amount_inr"],
+                    reference=p["reference"],
+                    collected_inr=p["collected_inr"], when=p["created_at"],
+                )
+                for o in await self.repo.observers_of(p["supplier_id"]):
+                    await self.notifier.to_party(o["id"], text)
+
+            for t in await self.repo.completions_to_tell_observers():
+                if not await self.repo.mark_completion_observed(t["id"]):
+                    continue
+                text = render_completion(
+                    reference=t["reference"],
+                    collected_inr=t["collected_inr"],
+                )
+                for o in await self.repo.observers_of(t["supplier_id"]):
+                    await self.notifier.to_party(o["id"], text)
+        except Exception:
+            log.exception("could not update the observer groups")
 
     async def _chase_held_payments(self) -> None:
         """

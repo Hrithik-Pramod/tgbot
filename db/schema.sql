@@ -20,7 +20,7 @@ BEGIN;
 -- group, its own bot, its own view of the book — so it is a role, not a
 -- flag. See migrate-017.
 CREATE TYPE party_role AS ENUM ('bridge', 'supplier', 'client',
-                               'introducer');
+                               'introducer', 'observer');
 CREATE TYPE trade_status AS ENUM ('open', 'awaiting_payment', 'completed', 'cancelled');
 CREATE TYPE deposit_status AS ENUM ('detected', 'confirmed', 'unallocated', 'orphaned');
 
@@ -57,6 +57,18 @@ CREATE TABLE parties (
     -- same introducer — not asked for, and free to leave possible.
     introducer_id   BIGINT      REFERENCES parties(id),
 
+    -- The vendor whose collections this group may watch, set on an
+    -- OBSERVER row. They see UTRs as they land and a notice when a deal
+    -- completes, and nothing else — no USDT, no rate, no margin, no
+    -- client, and not what is still outstanding (Bridge, 3 December 2026:
+    -- "a group that only allows them to see notifications of UTRS and when
+    -- completed ... so run offs").
+    --
+    -- Held on the observer rather than the vendor so one vendor can have
+    -- more than one such group later, and so a vendor with none is simply
+    -- a vendor nobody points at. See migrate-022.
+    observes_supplier_id BIGINT REFERENCES parties(id),
+
     -- Set on an INTRODUCER while the Bridge wants them to see nothing.
     -- NULL is running. Orders opened while this is set are stamped
     -- introducer_excluded and are invisible to them for ever; orders
@@ -76,7 +88,18 @@ CREATE TABLE parties (
     -- as something this column does not do, and somebody would eventually
     -- set it expecting the group to go quiet.
     CONSTRAINT parties_pause_is_for_introducers
-        CHECK (introducer_paused_at IS NULL OR role = 'introducer')
+        CHECK (introducer_paused_at IS NULL OR role = 'introducer'),
+    -- Only an observer watches. The mirror half — that an observer always
+    -- watches somebody — cannot be a CHECK: add_party inserts the row and
+    -- the column is set immediately after, so an all-at-once rule makes an
+    -- observer impossible to create, and Postgres cannot defer a CHECK.
+    --
+    -- It fails closed rather than open. Every query behind this role joins
+    -- ON observes_supplier_id, so a row without one is a group that sees
+    -- nothing at all — which is the safe direction for a disclosure
+    -- boundary to break in.
+    CONSTRAINT parties_observer_shape
+        CHECK (observes_supplier_id IS NULL OR role = 'observer')
 );
 
 CREATE INDEX parties_chat_idx ON parties (telegram_chat_id) WHERE is_active;
@@ -110,6 +133,35 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER parties_introducer_is_an_introducer
     BEFORE INSERT OR UPDATE OF introducer_id ON parties
     FOR EACH ROW EXECUTE FUNCTION introducer_must_be_an_introducer();
+
+
+-- The same shape for observers, and for the same reason a CHECK cannot do
+-- it: an observer pointed at the client or at the Bridge would be sent
+-- whoever's collections those were. See migrate-022.
+CREATE OR REPLACE FUNCTION observed_must_be_a_supplier()
+RETURNS trigger AS $$
+DECLARE
+    watched_role party_role;
+BEGIN
+    IF NEW.observes_supplier_id IS NULL THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.observes_supplier_id = NEW.id THEN
+        RAISE EXCEPTION 'a group cannot observe itself';
+    END IF;
+    SELECT role INTO watched_role
+      FROM parties WHERE id = NEW.observes_supplier_id;
+    IF watched_role IS DISTINCT FROM 'supplier' THEN
+        RAISE EXCEPTION 'party % is %, not a supplier',
+            NEW.observes_supplier_id, watched_role;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER parties_observed_is_a_supplier
+    BEFORE INSERT OR UPDATE OF observes_supplier_id ON parties
+    FOR EACH ROW EXECUTE FUNCTION observed_must_be_a_supplier();
 
 
 -- ---------------------------------------------------------------- bank accounts
@@ -335,6 +387,10 @@ CREATE TABLE trades (
     -- column at all. See migrate-021.
     introducer_excluded BOOLEAN NOT NULL DEFAULT FALSE,
 
+    -- When the run-off group was told this deal had finished. NULL means
+    -- still to send. See migrate-022.
+    observer_closed_at TIMESTAMPTZ,
+
     -- The two are set together when the order opens. This is what stops
     -- them being set apart afterwards.
     CONSTRAINT trades_excluded_pays_no_commission
@@ -436,6 +492,9 @@ CREATE INDEX trades_supplier_idx ON trades (supplier_id, opened_at DESC);
 
 -- The introducer's screens filter on this on every read. Partial, because
 -- an excluded order is never looked for by them again. See migrate-021.
+CREATE INDEX trades_unobserved_completion
+    ON trades (supplier_id) WHERE observer_closed_at IS NULL;
+
 CREATE INDEX trades_introducer_visible
     ON trades (supplier_id, opened_at)
     WHERE NOT introducer_excluded;
@@ -499,8 +558,17 @@ CREATE TABLE payments (
     beneficiary_account_id BIGINT NOT NULL REFERENCES bank_accounts(id),
     added_by        BIGINT      NOT NULL REFERENCES parties(id),
     sequence_no     INT         NOT NULL,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+    -- When the run-off group watching this vendor was told about it.
+    -- NULL means still to send; the monitor sweeps for them once a cycle
+    -- rather than every recording path remembering to push. See
+    -- migrate-022 and _tell_the_observers in monitor/tron.py.
+    observed_at     TIMESTAMPTZ
 );
+
+CREATE INDEX payments_unobserved
+    ON payments (trade_id) WHERE observed_at IS NULL;
 
 -- E3: a duplicate UTR is rejected. Global, not per-trade - the same bank
 -- reference must never appear twice anywhere in the ledger. The UTR is stored

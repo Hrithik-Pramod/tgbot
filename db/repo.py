@@ -3190,6 +3190,225 @@ class Repo:
             )
             return row is not None
 
+    # --------------------------------------------------------- the run-offs
+    #
+    # Two queries, both scoped by the observer's OWN id through the vendor
+    # they were registered against. An observer passes no id of anything —
+    # the party comes from the chat the command arrived in.
+    #
+    # NEITHER SELECTS inr_expected, usdt_received, A RATE, OR margin.
+    #
+    # Not "does not show" — does not select. A column that is fetched is a
+    # column a later formatter can print by accident, and the whole point of
+    # this role is that it is given less rather than shown less. The same
+    # reasoning as vendor_statement_rows, and the same test reads the SELECT.
+
+    async def observer_recent_payments(
+        self, observer_id: int, *, limit: int = 30,
+    ) -> list[asyncpg.Record]:
+        """
+        Payments on the watched vendor's deals, newest last.
+
+        collected_inr is the running total on THAT deal at the time of
+        reading — not a percentage and not a figure out of a total, because
+        both of those state the size of the deal.
+        """
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT p.utr, p.amount_inr, p.created_at,
+                       t.reference,
+                       (SELECT sum(q.amount_inr) FROM payments q
+                         WHERE q.trade_id = t.id
+                           AND q.id <= p.id)         AS collected_inr
+                  FROM payments p
+                  JOIN trades t ON t.id = p.trade_id
+                  JOIN parties o ON o.observes_supplier_id = t.supplier_id
+                 WHERE o.id = $1
+                 ORDER BY p.created_at DESC
+                 LIMIT $2
+                """,
+                observer_id, limit,
+            )
+            return list(reversed(rows))
+
+    async def observer_today(self, observer_id: int) -> Optional[asyncpg.Record]:
+        """
+        What the watched vendor has collected today, and over how many
+        payments. Counted to midnight in the desk's own day.
+        """
+        async with self.pool.acquire() as conn:
+            return await conn.fetchrow(
+                """
+                SELECT count(*)              AS payments,
+                       sum(p.amount_inr)     AS total_inr
+                  FROM payments p
+                  JOIN trades t ON t.id = p.trade_id
+                  JOIN parties o ON o.observes_supplier_id = t.supplier_id
+                 WHERE o.id = $1
+                   AND p.created_at >= date_trunc('day', now())
+                """,
+                observer_id,
+            )
+
+    async def payments_to_tell_observers(self) -> list[asyncpg.Record]:
+        """
+        Payments on a watched vendor that the run-offs have not been sent.
+
+        Only vendors somebody is actually watching. A desk with no observer
+        groups at all does no work here, and a payment on an unwatched
+        vendor is stamped by take_... below so it is not re-examined for
+        ever.
+        """
+        async with self.pool.acquire() as conn:
+            return await conn.fetch(
+                """
+                SELECT p.id, p.utr, p.amount_inr, p.created_at,
+                       t.reference, t.supplier_id,
+                       (SELECT sum(q.amount_inr) FROM payments q
+                         WHERE q.trade_id = t.id
+                           AND q.id <= p.id)        AS collected_inr
+                  FROM payments p
+                  JOIN trades t ON t.id = p.trade_id
+                 WHERE p.observed_at IS NULL
+                   AND EXISTS (SELECT 1 FROM parties o
+                                WHERE o.observes_supplier_id = t.supplier_id
+                                  AND o.role = 'observer' AND o.is_active)
+                 ORDER BY p.id
+                 LIMIT 50
+                """
+            )
+
+    async def mark_payment_observed(self, payment_id: int) -> bool:
+        """
+        Claim one payment for sending, exactly once.
+
+        Stamped in the same statement that reads it, so two sweeps landing
+        together cannot both send the same payment. The caller sends only
+        if this returns True.
+        """
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE payments SET observed_at = now()
+                 WHERE id = $1 AND observed_at IS NULL
+                RETURNING id
+                """,
+                payment_id,
+            )
+            return row is not None
+
+    async def completions_to_tell_observers(self) -> list[asyncpg.Record]:
+        """Finished deals on a watched vendor that have not been announced."""
+        async with self.pool.acquire() as conn:
+            return await conn.fetch(
+                """
+                SELECT t.id, t.reference, t.supplier_id,
+                       COALESCE((SELECT sum(p.amount_inr) FROM payments p
+                                  WHERE p.trade_id = t.id), 0) AS collected_inr
+                  FROM trades t
+                 WHERE t.status = 'completed'
+                   AND t.observer_closed_at IS NULL
+                   AND EXISTS (SELECT 1 FROM parties o
+                                WHERE o.observes_supplier_id = t.supplier_id
+                                  AND o.role = 'observer' AND o.is_active)
+                 ORDER BY t.id
+                 LIMIT 20
+                """
+            )
+
+    async def mark_completion_observed(self, trade_id: int) -> bool:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                UPDATE trades SET observer_closed_at = now()
+                 WHERE id = $1 AND observer_closed_at IS NULL
+                RETURNING id
+                """,
+                trade_id,
+            )
+            return row is not None
+
+    async def stamp_unwatched(self) -> int:
+        """
+        Stamp payments and completions belonging to vendors nobody watches.
+
+        Housekeeping, not a disclosure decision. Without it every sweep
+        re-reads the same growing set of rows that will never be sent, and
+        the day somebody registers an observer the backlog goes out at once
+        — months of a vendor's collections into a group created that
+        morning. The migration does this for everything existing; this
+        keeps it true afterwards.
+        """
+        async with self.pool.acquire() as conn:
+            a = await conn.execute(
+                """
+                UPDATE payments p SET observed_at = now()
+                  FROM trades t
+                 WHERE t.id = p.trade_id
+                   AND p.observed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM parties o
+                                    WHERE o.observes_supplier_id = t.supplier_id
+                                      AND o.role = 'observer' AND o.is_active)
+                """
+            )
+            b = await conn.execute(
+                """
+                UPDATE trades SET observer_closed_at = now()
+                 WHERE status = 'completed'
+                   AND observer_closed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM parties o
+                                    WHERE o.observes_supplier_id = trades.supplier_id
+                                      AND o.role = 'observer' AND o.is_active)
+                """
+            )
+            return int(a.split()[-1]) + int(b.split()[-1])
+
+    async def set_observed_supplier(
+        self, *, observer_id: int, supplier_id: int, actor_party_id: int,
+    ) -> None:
+        """
+        Point a run-off group at the vendor it watches.
+
+        Separate from add_party because add_party knows nothing about roles
+        that carry a reference. The trigger on the column refuses anything
+        that is not a supplier, so this cannot quietly point a group at the
+        client.
+        """
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "UPDATE parties SET observes_supplier_id = $2 WHERE id = $1",
+                    observer_id, supplier_id,
+                )
+                await self.audit(
+                    conn, actor_party_id=actor_party_id,
+                    action="observer.attached", entity_type="party",
+                    entity_id=observer_id,
+                    detail={"observes_supplier_id": supplier_id},
+                )
+
+    async def observers_of(self, supplier_id: int) -> list[asyncpg.Record]:
+        """
+        The groups watching this vendor, for pushing a payment to them.
+
+        A list rather than one row: the column is on the observer, so a
+        vendor may be watched by more than one group without this needing
+        to change.
+        """
+        async with self.pool.acquire() as conn:
+            return await conn.fetch(
+                """
+                SELECT id, label, telegram_chat_id
+                  FROM parties
+                 WHERE observes_supplier_id = $1
+                   AND role = 'observer'
+                   AND is_active
+                 ORDER BY id
+                """,
+                supplier_id,
+            )
+
     async def splittable_fresh_trade(
         self, supplier_id: int,
     ) -> Optional[asyncpg.Record]:

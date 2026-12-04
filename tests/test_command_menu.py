@@ -31,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bot import (bridge_bot, bridge_trade, client_bot,  # noqa: E402
-                 introducer_bot, supplier_bot)
+                 introducer_bot, observer_bot, supplier_bot)
 from bot.menu import MENUS, publish_menus  # noqa: E402
 
 MODULES = {
@@ -42,6 +42,7 @@ MODULES = {
     # its menu and its handlers must agree whether or not it is switched on —
     # the day the token is added is the worst day to discover they do not.
     "introducer": (introducer_bot,),
+    "observer": (observer_bot,),
 }
 
 
@@ -188,9 +189,11 @@ class TestTheMenusStayApart:
 
     def test_every_role_has_a_menu(self):
         """
-        Was "all three". The introducer joined on 23 November 2026.
+        Was "all three". The introducer joined on 23 November 2026 and the
+        run-off groups on 4 December.
         """
-        assert set(MENUS) == {"bridge", "supplier", "client", "introducer"}
+        assert set(MENUS) == {"bridge", "supplier", "client", "introducer",
+                              "observer"}
 
 
 class TestTheEntriesAreUsable:

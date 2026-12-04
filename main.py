@@ -18,6 +18,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from bot import (bridge_bot, bridge_trade, client_bot, membership, sending,
                  supplier_bot)
 from bot import introducer_bot as introducer_bot_mod
+from bot import observer_bot as observer_bot_mod
 from bot.auth import ChatRoleMiddleware
 from bot.escape import CommandEscapeMiddleware
 from bot.labels import run_label_sync
@@ -139,6 +140,25 @@ async def main() -> None:
         log.info("introducer bot is configured and will poll")
     else:
         log.info("no INTRODUCER_BOT_TOKEN set; the introducer bot is off")
+
+    # The fifth, on the same terms as the fourth: present only if its token
+    # is. The run-off groups came later still, and a desk that has none of
+    # them must not be unable to start because a token was never made.
+    observer_bot = None
+    if config.observer_bot_token:
+        observer_bot = Bot(config.observer_bot_token, default=default)
+        sending.install(observer_bot)
+        notifier.observer_bot = observer_bot
+        dispatchers.append(
+            (build_dispatcher([membership.build_router(),
+                               observer_bot_mod.router],
+                              repo, notifier, "observer", config),
+             observer_bot)
+        )
+        bots_by_role["observer"] = observer_bot
+        log.info("observer bot is configured and will poll")
+    else:
+        log.info("no OBSERVER_BOT_TOKEN set; the observer bot is off")
 
     # Before polling starts, so the menu is right the moment anyone types a
     # slash. /issue was live for eight days and invisible the whole time

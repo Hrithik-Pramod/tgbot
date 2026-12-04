@@ -158,6 +158,41 @@ class ChatRoleMiddleware(BaseMiddleware):
         except Exception:
             log.exception("could not announce unregistered chat %s", chat.id)
 
+    # Which bot a group of each role actually needs. Names, not handles:
+    # the handles are an environment's business and change between
+    # deployments, while "the supplier bot" is what the Bridge calls it.
+    _BOT_FOR_ROLE = {
+        "bridge": "the Bridge control bot",
+        "supplier": "the supplier bot",
+        "client": "the client bot",
+        "introducer": "the introducer bot",
+        "observer": "the run-off bot",
+    }
+
+    async def _say_wrong_bot(self, data, chat, registered_role: str) -> None:
+        """
+        Tell the Bridge which bot a group is actually waiting for.
+
+        Not said IN the group: the same disclosure rule as an unregistered
+        chat. A reply there would confirm to whoever is in it that this bot
+        is live and hint at what it does.
+        """
+        try:
+            notifier = data.get("notifier")
+            if notifier is None:
+                return
+            title = getattr(chat, "title", None) or "no title"
+            needs = self._BOT_FOR_ROLE.get(registered_role, registered_role)
+            await notifier.to_bridge(
+                "A group has the wrong bot in it, so it is being ignored.\n\n"
+                f"  {title}\n"
+                f"  chat id  {chat.id}\n"
+                f"  registered as  {registered_role}\n\n"
+                f"It needs {needs}. Add that one and remove the other."
+            )
+        except Exception:
+            log.exception("could not report the wrong bot in chat %s", chat.id)
+
     async def __call__(
         self,
         handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
@@ -197,6 +232,20 @@ class ChatRoleMiddleware(BaseMiddleware):
                 "chat %s is registered as %s but the command reached the %s bot",
                 chat.id, party["role"], self.required_role,
             )
+            # And SAY so, since 4 December 2026.
+            #
+            # Logging it was the whole response, and a log nobody is reading
+            # is indistinguishable from silence. Five bots now serve five
+            # roles with near-identical handles, and in the week of
+            # 26 November three groups went dead because the wrong one was
+            # added — each costing an hour of "it's not showing on UI" while
+            # the answer sat in a log file.
+            #
+            #     ok, got it on Spearmint — Bridge, 3 December 2026
+            #
+            # Wrapped, because a diagnostic must never be why a message is
+            # refused. The chat is rejected either way, on the line below.
+            await self._say_wrong_bot(data, chat, party["role"])
             return None
 
         if (

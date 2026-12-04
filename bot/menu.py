@@ -56,6 +56,7 @@ MENUS: dict[str, list[tuple[str, str]]] = {
         ("correct",      "reopen a completed trade or remove a payment"),
         ("addvendor",    "register a new vendor group"),
         ("addintroducer","register an introducer and their vendor"),
+        ("addobserver",  "register a run-off group for a vendor"),
         ("comms",        "commission owed to introducers"),
         ("stop",         "pause an introducer, hiding new orders from them"),
         ("start",        "show who is paused, and let them see again"),
@@ -76,6 +77,10 @@ MENUS: dict[str, list[tuple[str, str]]] = {
         ("progress",       "how much of your INR has arrived"),
         ("history",        "deals you finished in the last few days"),
         ("statement",      "90 days of UTRs and values as a CSV"),
+    ],
+    "observer": [
+        ("utrs",   "payments received so far"),
+        ("today",  "what has come in today"),
     ],
     "introducer": [
         ("progress",  "deals collecting now on your vendor"),
