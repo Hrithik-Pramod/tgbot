@@ -1705,8 +1705,8 @@ async def summary_supplier(call: CallbackQuery, repo) -> None:
     async with repo.pool.acquire() as conn:
         trades = await conn.fetch(
             """
-            SELECT t.reference, t.usdt_received, t.inr_expected, t.status,
-                   c.label AS client_label,
+            SELECT t.id, t.reference, t.usdt_received, t.inr_expected,
+                   t.status, c.label AS client_label,
                    COALESCE(SUM(p.amount_inr), 0) AS paid
             FROM trades t
             JOIN parties c ON c.id = t.client_id
@@ -1717,6 +1717,56 @@ async def summary_supplier(call: CallbackQuery, repo) -> None:
             """,
             supplier_id,
         )
+
+        # Which account the money actually went into.
+        #
+        #     i need an addition to my summary also, i need to see the
+        #     account it was sent from ... just the name of the account will
+        #     be fine, but this will assist massively
+        #     /summary and the account they chose to send to
+        #     — Bridge, 4 December 2026
+        #
+        # Per account rather than one name per order. An order can collect
+        # into more than one — a vendor registers several and the client is
+        # told to use whichever was issued — and on 3 December the thing
+        # that cost him two hours was not knowing which of two accounts
+        # under one name a slip had landed in.
+        #
+        # Summed as well as named, because "which account" and "how much
+        # went there" are the same question when there is more than one.
+        by_account = {}
+        for row in await conn.fetch(
+            """
+            SELECT p.trade_id, b.account_name,
+                   SUM(p.amount_inr) AS paid
+            FROM payments p
+            JOIN bank_accounts b ON b.id = p.beneficiary_account_id
+            JOIN trades t ON t.id = p.trade_id
+            WHERE t.supplier_id = $1
+              AND t.status IN ('open', 'awaiting_payment')
+            GROUP BY p.trade_id, b.account_name
+            ORDER BY SUM(p.amount_inr) DESC
+            """,
+            supplier_id,
+        ):
+            by_account.setdefault(row["trade_id"], []).append(row)
+
+        # And where nothing has arrived yet: the account the instruction
+        # named. Otherwise an order waiting on its first rupee shows no
+        # account at all, which reads as "not set" rather than "not paid".
+        issued = {}
+        for row in await conn.fetch(
+            """
+            SELECT DISTINCT ps.trade_id, b.account_name
+            FROM payment_slots ps
+            JOIN bank_accounts b ON b.id = ps.bank_account_id
+            JOIN trades t ON t.id = ps.trade_id
+            WHERE t.supplier_id = $1
+              AND t.status IN ('open', 'awaiting_payment')
+            """,
+            supplier_id,
+        ):
+            issued.setdefault(row["trade_id"], []).append(row["account_name"])
 
     if not trades:
         await call.message.edit_text("No open trades for this supplier.")
@@ -1731,6 +1781,23 @@ async def summary_supplier(call: CallbackQuery, repo) -> None:
         lines.append(f"INR expected:  ₹{fmt_inr(t['inr_expected'])}")
         lines.append(f"Collected:     ₹{fmt_inr(t['paid'])}")
         lines.append(f"Outstanding:   ₹{fmt_inr(outstanding)}")
+
+        paid_into = by_account.get(t["id"], [])
+        if len(paid_into) == 1:
+            lines.append(f"Into:          {paid_into[0]['account_name']}")
+        elif paid_into:
+            lines.append("Into:")
+            for row in paid_into:
+                lines.append(
+                    f"   {row['account_name']}   ₹{fmt_inr(row['paid'])}"
+                )
+        else:
+            # Nothing in yet. Name what they were asked to pay, so the line
+            # never reads as an order with no account against it.
+            waiting = issued.get(t["id"], [])
+            if waiting:
+                lines.append(f"Into:          {', '.join(waiting)}  (nothing yet)")
+
         lines.append("")
 
     await call.message.edit_text("\n".join(lines).rstrip())
