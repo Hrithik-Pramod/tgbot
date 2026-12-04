@@ -2199,6 +2199,28 @@ class Repo:
                 SELECT DISTINCT ON (w.supplier_id, w.client_id)
                   s.label AS supplier_label,
                   c.label AS client_label,
+                  -- Which accounts the live orders are collecting into.
+                  --
+                  --     can you show on front screen before going into
+                  --     specific? — Bridge, 4 December 2026
+                  --
+                  -- Asked of payment_slots rather than of payments: the
+                  -- account an order was ISSUED against exists from the
+                  -- moment the instruction goes out, so an order waiting on
+                  -- its first rupee still names one. Reading it from
+                  -- payments would leave exactly the orders he is chasing
+                  -- with a blank where the account should be.
+                  --
+                  -- DISTINCT because two orders on one vendor often share
+                  -- an account, and the front screen is a glance.
+                  COALESCE((SELECT string_agg(DISTINCT b.account_name, ', ')
+                    FROM payment_slots ps
+                    JOIN bank_accounts b ON b.id = ps.bank_account_id
+                    JOIN trades t ON t.id = ps.trade_id
+                    WHERE t.supplier_id = w.supplier_id
+                      AND t.client_id = w.client_id
+                      AND t.status IN ('open','awaiting_payment')), '')
+                    AS collecting_into,
                   (SELECT count(*) FROM trades t
                     WHERE t.supplier_id = w.supplier_id
                       AND t.client_id = w.client_id

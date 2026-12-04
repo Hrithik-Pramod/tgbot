@@ -424,6 +424,18 @@ async def cmd_progress(message: Message, repo) -> None:
                 lines.append(f"  OVERPAID     ₹{fmt_inr(-outstanding)}")
             else:
                 lines.append("  Paid in full — close it with /done or /issue")
+            # Where that money is going, on the glance screen.
+            #
+            #     can you show on front screen before going into specific?
+            #     — Bridge, 4 December 2026
+            #
+            # Asked for the day after one physical account registered under
+            # four spellings sent eleven payments to the wrong vendor. The
+            # front screen is where he notices two vendors collecting into
+            # the same name; /summary is where he finds out afterwards.
+            if r["collecting_into"]:
+                lines.append(f"  Into  {r['collecting_into']}")
+
             if r["uninstructed"]:
                 # A trade the client has not been told about collects nothing
                 # and looks identical to one that is merely slow.
